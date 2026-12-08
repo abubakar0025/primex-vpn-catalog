@@ -29,55 +29,43 @@ jobs:
       - name: Validate the publication rules
         run: python3 -m unittest discover -s tests
 
-      - name: Fetch the public Worker catalog
-        id: worker
-        shell: bash
-        run: |
-          set -euo pipefail
-          input="$RUNNER_TEMP/primex-worker-catalog.json"
-          trap 'rm -f "$input"' ERR
-          response="$(curl -q --silent --show-error --fail --proto '=https' \
-            --connect-timeout 5 --max-time 20 --max-filesize 1048576 \
-            --output "$input" --write-out '%{http_code} %{content_type}' \
-            'https://primex-profile-backup.abubakar0025.workers.dev/catalog.json')"
-          case "$response" in
-            '200 application/json'|'200 application/json;'*) ;;
-            *)
-              rm -f "$input"
-              printf 'Worker did not return a JSON catalog.\n' >&2
-              exit 1
-              ;;
-          esac
-
-      - name: Check primary availability after a failed Worker fetch
-        if: failure() && steps.worker.outcome == 'failure'
+      - name: Fetch and validate the public catalog
+        id: catalog
         shell: bash
         run: |
           set -euo pipefail
           input="$(mktemp)"
           trap 'rm -f "$input"' EXIT
-          response="$(curl -q --silent --proto '=https' --connect-timeout 4 --max-time 8 \
-            --max-filesize 1048576 --output "$input" --write-out '%{http_code} %{content_type}' \
-            "https://admin.privatevpnproxy.app/api/v1/config?backupCheck=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")" || response=000
-          printf 'Primary catalog HTTP %s\n' "${response%% *}"
-          case "$response" in
-            '200 application/json'|'200 application/json;'*)
-              python3 -m scripts.diagnose_primary "$input"
+          fetch_catalog() {
+            curl -q --silent --proto '=https' --connect-timeout 5 --max-time 20 \
+              --max-filesize 1048576 --output "$input" --write-out '%{http_code} %{content_type}' "$1"
+          }
+          source=worker
+          result=0
+          response="$(fetch_catalog 'https://primex-profile-backup.abubakar0025.workers.dev/catalog.json')" || result=$?
+          printf 'Worker catalog HTTP %s\n' "${response%% *}"
+          case "$result:$response" in
+            '0:200 application/json'|'0:200 application/json;'*) ;;
+            '0:500 '*|'0:502 '*|'0:503 '*|'0:504 '*|'0:520 '*|'0:521 '*|'0:522 '*|'0:523 '*|'0:524 '*|\
+            '5:000 '*|'6:000 '*|'7:000 '*|'28:000 '*|'52:000 '*|'55:000 '*|'56:000 '*)
+              source=primary
+              printf 'Worker unavailable. Checking the primary public catalog.\n'
+              response="$(fetch_catalog "https://admin.privatevpnproxy.app/api/v1/config?backupCheck=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")"
+              printf 'Primary catalog HTTP %s\n' "${response%% *}"
+              case "$response" in
+                '200 application/json'|'200 application/json;'*) ;;
+                *) printf 'Primary did not return a JSON catalog.\n' >&2; exit 1 ;;
+              esac
               ;;
-            '200 '*)
-              printf 'Primary release validation failed: expected a JSON response.\n'
+            *)
+              printf 'Worker response was rejected.\n' >&2
+              exit 1
               ;;
           esac
-
-      - name: Validate the Worker catalog
-        id: catalog
-        shell: bash
-        run: |
-          set -euo pipefail
-          input="$RUNNER_TEMP/primex-worker-catalog.json"
-          trap 'rm -f "$input"' EXIT
-          expires_at="$(python3 scripts/publish_catalog.py "$input" "$RUNNER_TEMP/primex-pages")"
+          expires_at="$(python3 scripts/publish_catalog.py --source "$source" "$input" "$RUNNER_TEMP/primex-pages")"
           printf 'expires_at=%s\n' "$expires_at" >> "$GITHUB_OUTPUT"
+          python3 -c 'import json,sys; print("Public server count:",len(json.load(open(sys.argv[1]))["config"]["servers"]))' \
+            "$RUNNER_TEMP/primex-pages/catalog.json"
 
       - name: Upload the validated catalog
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4

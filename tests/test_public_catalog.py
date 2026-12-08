@@ -50,6 +50,23 @@ class PublicCatalogTest(unittest.TestCase):
             self.assertEqual([path.name for path in site.iterdir()], ["catalog.json"])
             self.assertEqual(json.loads((site / "catalog.json").read_text()), expected)
 
+    def test_primary_capture_only_adds_its_own_issuance_time(self):
+        expected = valid_document()
+        expected.pop("backupCreatedAt")
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "primary-response"
+            site = Path(directory) / "site"
+            source.write_text(json.dumps(expected), encoding="utf-8")
+            expiry = stage_catalog(source, site, now=NOW, from_primary=True)
+            self.assertEqual(expiry, NOW + timedelta(hours=24))
+            published = json.loads((site / "catalog.json").read_text())
+            self.assertEqual(published.pop("backupCreatedAt"), "2026-12-09T12:00:00Z")
+            self.assertEqual(published, expected)
+            stale = valid_document()
+            source.write_text(json.dumps(stale), encoding="utf-8")
+            with self.assertRaises(InvalidCatalog):
+                stage_catalog(source, site, now=NOW, from_primary=True)
+
     def test_bad_replies_cannot_stage_or_replace_an_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "http-response"

@@ -187,13 +187,19 @@ def validate_catalog(document, now):
     return expiry
 
 
-def stage_catalog(source, site, *, now):
+def stage_catalog(source, site, *, now, from_primary=False):
     with source.open("rb") as incoming:
         payload = incoming.read(MAX_BYTES + 1)
     require(len(payload) <= MAX_BYTES, "Public catalog exceeds the size limit.")
     document = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object)
+    if from_primary:
+        require(
+            isinstance(document, dict) and "backupCreatedAt" not in document,
+            "Expected a primary catalog without a backup timestamp.",
+        )
+        document["backupCreatedAt"] = now.isoformat().replace("+00:00", "Z")
     expiry = validate_catalog(document, now)
-    # Only the verified metadata is staged. The original issuance time is retained.
+    # The staged catalog keeps its Worker issuance or direct capture time.
     site.mkdir(parents=True, exist_ok=True)
     snapshot = site / "catalog.json"
     snapshot.write_text(json.dumps(document, ensure_ascii=True, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -202,11 +208,17 @@ def stage_catalog(source, site, *, now):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path)
+    parser.add_argument("--source", choices=("worker", "primary"), default="worker")
+    parser.add_argument("input", type=Path)
     parser.add_argument("site", type=Path)
     args = parser.parse_args()
     try:
-        expiry = stage_catalog(args.source, args.site, now=datetime.now(timezone.utc))
+        expiry = stage_catalog(
+            args.input,
+            args.site,
+            now=datetime.now(timezone.utc),
+            from_primary=args.source == "primary",
+        )
     except InvalidCatalog as error:
         print(f"Catalog rejected: {error}", file=sys.stderr)
         return 1
