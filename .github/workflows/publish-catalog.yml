@@ -53,10 +53,21 @@ jobs:
         if: failure() && steps.worker.outcome == 'failure'
         shell: bash
         run: |
-          status="$(curl -q --silent --proto '=https' --connect-timeout 4 --max-time 8 \
-            --max-filesize 1048576 --output /dev/null --write-out '%{http_code}' \
-            'https://admin.privatevpnproxy.app/api/v1/config')" || status=000
-          printf 'Primary catalog HTTP %s\n' "$status"
+          set -euo pipefail
+          input="$(mktemp)"
+          trap 'rm -f "$input"' EXIT
+          response="$(curl -q --silent --proto '=https' --connect-timeout 4 --max-time 8 \
+            --max-filesize 1048576 --output "$input" --write-out '%{http_code} %{content_type}' \
+            "https://admin.privatevpnproxy.app/api/v1/config?backupCheck=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")" || response=000
+          printf 'Primary catalog HTTP %s\n' "${response%% *}"
+          case "$response" in
+            '200 application/json'|'200 application/json;'*)
+              python3 -m scripts.diagnose_primary "$input"
+              ;;
+            '200 '*)
+              printf 'Primary release validation failed: expected a JSON response.\n'
+              ;;
+          esac
 
       - name: Validate the Worker catalog
         id: catalog
