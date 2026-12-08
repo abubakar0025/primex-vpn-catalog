@@ -1,0 +1,81 @@
+name: Publish PrimeX catalog
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: primex-catalog-pages
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'abubakar0025/primex-vpn-catalog' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      expires_at: ${{ steps.catalog.outputs.expires_at }}
+    steps:
+      - name: Check out the validator
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate the publication rules
+        run: python3 -m unittest discover -s tests
+
+      - name: Fetch and validate the public Worker catalog
+        id: catalog
+        shell: bash
+        run: |
+          set -euo pipefail
+          input="$(mktemp)"
+          trap 'rm -f "$input"' EXIT
+          response="$(curl -q --silent --show-error --fail --proto '=https' \
+            --connect-timeout 5 --max-time 20 --max-filesize 1048576 \
+            --output "$input" --write-out '%{http_code} %{content_type}' \
+            'https://primex-profile-backup.abubakar0025.workers.dev/catalog.json')"
+          case "$response" in
+            '200 application/json'|'200 application/json;'*) ;;
+            *) printf 'Worker did not return a JSON catalog.\n' >&2; exit 1 ;;
+          esac
+          expires_at="$(python3 scripts/publish_catalog.py "$input" "$RUNNER_TEMP/primex-pages")"
+          printf 'expires_at=%s\n' "$expires_at" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the validated catalog
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: ${{ runner.temp }}/primex-pages
+
+  deploy:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check expiry after queuing
+        shell: bash
+        env:
+          EXPIRES_AT: ${{ needs.validate.outputs.expires_at }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$EXPIRES_AT" =~ ^[0-9]+$ ]] || (( EXPIRES_AT - $(date -u +%s) <= 300 )); then
+            printf 'Snapshot will expire during the deployment window.\n' >&2
+            exit 1
+          fi
+
+      - name: Deploy catalog to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+        with:
+          timeout: 180000
